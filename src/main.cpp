@@ -92,16 +92,61 @@ namespace {
                    (HYPERK_DIRECT_A == 192 && HYPERK_DIRECT_B == 168)) &&
                   HYPERK_DIRECT_B >= 0 && HYPERK_DIRECT_B <= 255 && HYPERK_DIRECT_C >= 0 && HYPERK_DIRECT_C <= 255,
                   "Direct prefix must be RFC1918 and octets valid");
-    const IPAddress directIP(HYPERK_DIRECT_A, HYPERK_DIRECT_B, HYPERK_DIRECT_C, 2);
+    #ifndef HYPERK_STREAM_PREFERENCE
+        #define HYPERK_STREAM_PREFERENCE 1
+    #endif
+    #ifndef HYPERK_STREAM_FALLBACK
+        #define HYPERK_STREAM_FALLBACK 0
+    #endif
+    #ifndef HYPERK_STREAM_RETURN_DELAY_MS
+        #define HYPERK_STREAM_RETURN_DELAY_MS 5000
+    #endif
+    static_assert(HYPERK_STREAM_PREFERENCE == 1 || HYPERK_STREAM_PREFERENCE == 2,
+                  "Stream preference: 1 Ethernet, 2 Wi-Fi");
+    static_assert(HYPERK_STREAM_FALLBACK == 0 || HYPERK_STREAM_FALLBACK == 1,
+                  "Stream fallback: 0 disabled, 1 enabled");
+    static_assert(HYPERK_STREAM_RETURN_DELAY_MS >= 1000 && HYPERK_STREAM_RETURN_DELAY_MS <= 60000,
+                  "Preferred link must settle for 1-60 seconds before preemption");
+    DualDirect::StreamPolicy streamPolicy(HYPERK_STREAM_PREFERENCE == 1 ?
+        DualDirect::Link::Ethernet : DualDirect::Link::WiFi,
+        HYPERK_STREAM_FALLBACK == 1, HYPERK_STREAM_RETURN_DELAY_MS);
+    DualDirect::Link streamLink = DualDirect::Link::None;
+    IPAddress streamIP, previousWifiIP;
+    #ifndef HYPERK_DIRECT_HOST
+        #define HYPERK_DIRECT_HOST 2
+    #endif
+    static_assert(HYPERK_DIRECT_HOST == 1 || HYPERK_DIRECT_HOST == 2,
+                  "Choose usable /30 host 1 or 2");
+    const IPAddress directIP(HYPERK_DIRECT_A, HYPERK_DIRECT_B, HYPERK_DIRECT_C, HYPERK_DIRECT_HOST);
     const IPAddress directMask(255, 255, 255, 252);
     const IPAddress noAddress(0, 0, 0, 0);
     bool ethStarted = false, ethConfigured = false, staConfigured = false;
-    bool ddpBound = false, realtimeBound = false, rawBound = false;
+    bool streamBound = false;
     bool mdnsStarted = false;
     DualDirect::Retry ethStartRetry, staRetry, udpRetry;
 
+    uint32_t ipv4(const IPAddress& ip) {
+        return (uint32_t(ip[0]) << 24) | (uint32_t(ip[1]) << 16) |
+               (uint32_t(ip[2]) << 8) | uint32_t(ip[3]);
+    }
+
     void maintainDirectNetwork() {
         const uint32_t now = millis();
+        const IPAddress wifiIP = WiFi.localIP();
+        const bool wifiReady = staConfigured && WiFi.status() == WL_CONNECTED && wifiIP != noAddress;
+        if (wifiIP != previousWifiIP) {
+            streamPolicy.addressChanged(DualDirect::Link::WiFi);
+            previousWifiIP = wifiIP;
+        }
+        const bool overlap = wifiReady && DualDirect::overlaps(ipv4(directIP), ipv4(directMask),
+                                  ipv4(wifiIP), ipv4(WiFi.subnetMask()));
+        // Prefer the established Wi-Fi management link when prefixes collide.
+        // A DHCP renewal may change the Wi-Fi subnet after boot.
+        if (overlap && ethConfigured) {
+            ethConfigured = false;
+            ETH.end();
+            ethStarted = ETH.started();
+        }
         if (ethConfigured && (ETH.localIP() != directIP ||
                               ETH.subnetMask() != directMask ||
                               ETH.gatewayIP() != noAddress ||
@@ -111,7 +156,7 @@ namespace {
             ETH.end();
             ethStarted = ETH.started();
         }
-        if (!ethConfigured && ethStartRetry.due(now, 10000)) {
+        if (!overlap && !ethConfigured && ethStartRetry.due(now, 10000)) {
             // No DHCP server belongs on the dedicated cable. Arduino
             // ETH.begin starts the driver; configure immediately, and
             // stop it on any failed static/route readback.
@@ -151,23 +196,34 @@ namespace {
                 }
             }
         }
-        const bool ethReady = ethConfigured && ETH.linkUp();
-        if (!ethReady && hasEthernet) {
-            // Discard stale queued stream packets on loss of the direct link.
-            udpDDP.stop(); udpRealTime.stop(); udpRAW.stop();
-            ddpBound = realtimeBound = rawBound = false;
-            udpRetry.reset();
-        }
-        hasEthernet = ethReady;
+        hasEthernet = ethConfigured && ETH.linkUp();
         if (staConfigured && WiFi.status() != WL_CONNECTED && staRetry.due(now, 15000)) {
             WiFi.reconnect();
         }
-        // Don't stop ETH or mutate Wi-Fi when the other link drops.
-        // Bind streams only after the ETH address is usable; HTTP unchanged.
-        if (hasEthernet && (!ddpBound || !realtimeBound || !rawBound) && udpRetry.due(now, 1000)) {
-            if (!ddpBound) ddpBound = udpDDP.begin(directIP, 4048);
-            if (!realtimeBound) realtimeBound = udpRealTime.begin(directIP, 21324);
-            if (!rawBound) rawBound = udpRAW.begin(directIP, 5568);
+        const auto nextLink = streamPolicy.select(now, hasEthernet, wifiReady);
+        const IPAddress nextIP = nextLink == DualDirect::Link::Ethernet ? directIP :
+                                 nextLink == DualDirect::Link::WiFi ? wifiIP : noAddress;
+        if (nextLink != streamLink || nextIP != streamIP) {
+            // Exactly one set of receive sockets. Stop and discard old queues
+            // before binding a replacement link, including a renewed DHCP IP.
+            if (streamLink != DualDirect::Link::None) {
+                udpDDP.stop(); udpRealTime.stop(); udpRAW.stop();
+            }
+            streamBound = false;
+            streamLink = nextLink;
+            streamIP = nextIP;
+            udpRetry.reset();
+        }
+        if (streamLink != DualDirect::Link::None && !streamBound && udpRetry.due(now, 1000)) {
+            const bool ddpBound = udpDDP.begin(streamIP, 4048);
+            const bool realtimeBound = udpRealTime.begin(streamIP, 21324);
+            const bool rawBound = udpRAW.begin(streamIP, 5568);
+            streamBound = ddpBound && realtimeBound && rawBound;
+            if (!streamBound) {
+                // Treat the receiver ports as one transaction; do not leave
+                // partial protocol availability after a failed bind.
+                udpDDP.stop(); udpRealTime.stop(); udpRAW.stop();
+            }
         }
     }
 
@@ -329,10 +385,10 @@ void loop()
         Mdns::startMDNS();
         mdnsStarted = true;
     }
-    if (hasEthernet) {
-        if (ddpBound) UdpReceiver::handleDDP(udpDDP);
-        if (realtimeBound) UdpReceiver::handleRealTime(udpRealTime);
-        if (rawBound) UdpReceiver::handleRAW(udpRAW);
+    if (streamBound) {
+        UdpReceiver::handleDDP(udpDDP);
+        UdpReceiver::handleRealTime(udpRealTime);
+        UdpReceiver::handleRAW(udpRAW);
     }
     #else
     if (!inAPMode) {
