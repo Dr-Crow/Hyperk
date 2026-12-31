@@ -1,5 +1,6 @@
 import os
 import sys
+import shutil
 
 Import("env")
 
@@ -20,8 +21,12 @@ print(f"\n[ccache] === {pio_env.upper()} ===")
 print(f"[ccache] DIR: {ccache_dir}")
 print(f"[ccache] CMD: {ccache_cmd}")
 
+ccache_available = (sys.platform.startswith("win32") and os.path.isfile(os.path.join(env["PROJECT_DIR"], "ccache.exe"))) or shutil.which("ccache")
+if not ccache_available:
+    print("[ccache] Optional cache unavailable; compiling directly")
+
 for var in ("CCCOM", "CXXCOM", "ASCOM"):
-    if var in env:
+    if ccache_available and var in env:
         old = env[var]
         env[var] = f"{ccache_cmd} {old}"
         print(f"[ccache] Wrapped {var} → {env[var]}")
